@@ -8,7 +8,7 @@
 
 using namespace taco; 
 
-// works for sqaure!!!
+// FP32 CSR matrix times a dense vector.
 class CudaSpmv : public AbstractFunctionInterface{
     public: 
         CudaSpmv() : x(TensorObject(Type(taco::Float32, {Dimension(), Dimension()}), Format{Dense, Sparse})), 

@@ -47,6 +47,7 @@ static void bench_spmv_cuda(benchmark::State& state) {
     for (int i = 0; i < dim; i++) {
       C.insert({i}, (float)i);
     }
+    C.pack();
 
     IndexVar i("i");
     IndexVar j("j");
