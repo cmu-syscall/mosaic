@@ -95,6 +95,10 @@ std::ostream& TensorArg::print(std::ostream& os) const{
   return os;
 }
 
+std::ostream& TensorName::print(std::ostream& os) const {
+  return os << (tvar.defined() ? tvar.getName() : var.getName());
+}
+
 std::ostream& AddrDeclVarArg::print(std::ostream& os) const{
   os << "&" << var.getName();
   return os;

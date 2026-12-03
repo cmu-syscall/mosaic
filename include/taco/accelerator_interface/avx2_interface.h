@@ -45,4 +45,4 @@ class AVXSaxpy : public AbstractFunctionInterface{
 
 };
 
-#endif 
+#endif

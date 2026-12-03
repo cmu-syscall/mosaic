@@ -168,6 +168,7 @@ struct  AddrTensorVar : public TransferTypeArgs{
 struct  TensorName : public TransferTypeArgs{
     explicit TensorName(const TensorObject& var): TransferTypeArgs(TENSOR_NAME), var(var) {}
     explicit TensorName(const TensorVar& tvar): TransferTypeArgs(TENSOR_NAME), tvar(tvar) {}
+    std::ostream& print(std::ostream& os) const override;
     TensorObject var;
     TensorVar tvar;
 

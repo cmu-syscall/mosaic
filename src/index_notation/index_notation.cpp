@@ -4713,14 +4713,8 @@ std::vector<IndexStmt> IndexStmt::helperCheckForMatches(IndexStmt stmt, std::vec
     std::vector<IndexExpr> visitedExpressions;
 
     for (auto expr: matchedExprs){
-      bool duplicate = false;
-      for (auto previous: visitedExpressions) {
-        if (equals(previous, expr)) {
-          duplicate = true;
-          break;
-        }
-      }
-      if (duplicate) continue;
+      if (std::any_of(visitedExpressions.begin(), visitedExpressions.end(),
+                      [&](IndexExpr previous) { return equals(previous, expr); })) continue;
       visitedExpressions.push_back(expr);
       argumentMap = hasPreciseMatch(expr, reduxRefStmt.getRhs());
       if (argumentMap.possible){
@@ -4871,7 +4865,8 @@ static bool sameSchedule(IndexStmt a, IndexStmt b) {
   return left.opaque == right.opaque && left.merges == right.merges && equals(a, b);
 }
 
-std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<FunctionInterface> functionInterfaces) const{
+std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<FunctionInterface> functionInterfaces,
+                                               bool simplifyConstants) const{
 
   std::vector<IndexStmt> possibleRewrites = generateEquivalentStmts(stmt, 2);
   std::vector<IndexStmt> possibleStmts;
@@ -4883,7 +4878,7 @@ std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<Fun
 
   std::vector<IndexStmt> simplified;
   for (auto candidate : possibleStmts) {
-    candidate = helperSimplifyConstants(candidate);
+    if (simplifyConstants) candidate = helperSimplifyConstants(candidate);
     if (std::none_of(simplified.begin(), simplified.end(),
                     [&](IndexStmt previous) { return sameSchedule(previous, candidate); }))
       simplified.push_back(candidate);
