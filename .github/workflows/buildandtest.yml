@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - claude/project-thread-76i8ee  # TEMP: validate before PR
   pull_request:
   workflow_dispatch:
 
