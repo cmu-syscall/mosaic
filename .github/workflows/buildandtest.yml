@@ -71,6 +71,7 @@ jobs:
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_POLICY_VERSION_MINIMUM=3.10
+          -DGIT_SUBMODULE=OFF
           -DBENCHMARK_DOWNLOAD_DEPENDENCIES=ON
           -DBENCHMARK_ENABLE_TESTING=OFF
           -DOPENMP=ON
