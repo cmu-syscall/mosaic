@@ -38,12 +38,11 @@ jobs:
       TACO_CFLAGS: "-O3 -ffast-math -std=c99 -mavx"
       # Tests that need libraries CI does not install (TBLIS, GSL, MKL, CUDA,
       # Stardust data), plus known failures tracked separately:
-      #   */expr.storage/*, */alloc.storage/*: segfault in TensorBase::needsPack
       #   taco-cli-test: debug "temp dir" output breaks the expected CLI output
       # accelerateNotation tests are run in their own serial step because
       # they write SMTpython.py to the working directory.
       CTEST_EXCLUDE: >-
-        ^interface\.[A-Za-z]*([Tt]blis|GSL|[Gg]sl|MKL|[Mm]kl|[Cc]uda|[Ss]tardust)[A-Za-z]*$|^interface\.(DimReduceDot|tensorPlusSampleCode)$|storage/|^taco-cli-test$|^accelerateNotation\.
+        ^interface\.[A-Za-z]*([Tt]blis|GSL|[Gg]sl|MKL|[Mm]kl|[Cc]uda|[Ss]tardust)[A-Za-z]*$|^interface\.(DimReduceDot|tensorPlusSampleCode)$|^taco-cli-test$|^accelerateNotation\.
 
     steps:
       # Installed before checkout so actions/checkout can use git for
