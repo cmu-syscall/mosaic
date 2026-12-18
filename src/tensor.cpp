@@ -21,6 +21,7 @@
 //#include "codegen/codegen_cuda.h"
 //#include "taco/taco_tensor_t.h"
 #include "taco/index_notation/index_notation_visitor.h"
+#include "taco/index_notation/index_notation_rewriter.h"
 #include "taco/index_notation/transformations.h"
 #include "taco/ir/ir.h"
 #include "taco/ir/ir_printer.h"
@@ -654,10 +655,67 @@ void TensorBase::accelerateOff(){
   content->accelerate = false;
 }
 
+/// Returns a copy of `stmt` in which every AccessTensorNode is replaced by a
+/// plain AccessNode with the same TensorVar, index variables and modifiers.
+/// The copy compares as isomorphic to the original but does not own any of
+/// the tensors it accesses (see AccessTensorNode::tensorOwner).
+static IndexStmt stripTensorOwnership(IndexStmt stmt) {
+  struct StripTensorOwnership : public IndexNotationRewriter {
+    using IndexNotationRewriter::visit;
+
+    void visit(const AccessNode* op) {
+      if (isa<AccessTensorNode>(op)) {
+        expr = new AccessNode(op->tensorVar, op->indexVars,
+                              op->packageModifiers(), op->isAccessingStructure);
+      } else {
+        expr = op;
+      }
+    }
+
+    // IndexNotationRewriter skips the left-hand side of assignments.
+    void visit(const AssignmentNode* op) {
+      IndexExpr lhs = rewrite(op->lhs);
+      IndexExpr rhs = rewrite(op->rhs);
+      if (lhs == op->lhs && rhs == op->rhs) {
+        stmt = op;
+      } else {
+        stmt = new AssignmentNode(to<Access>(lhs), rhs, op->op);
+      }
+    }
+
+    // Accelerator code generators hold the expressions they replace. The
+    // isomorphism check ignores them, so strip them as well.
+    ConcreteAccelerateCodeGenerator strip(
+        const ConcreteAccelerateCodeGenerator& gen) {
+      return ConcreteAccelerateCodeGenerator(
+          gen.getFunctionName(), gen.getReturnType(), rewrite(gen.getLHS()),
+          rewrite(gen.getRHS()), gen.getArguments(), gen.getCallBefore(),
+          gen.getCallAfter());
+    }
+
+    void visit(const AccelerateNode* op) {
+      stmt = new AccelerateNode(rewrite(op->consumer), rewrite(op->producer),
+                                strip(op->accelGen));
+    }
+
+    void visit(const InterfaceCallNode* op) {
+      IndexStmt producer = rewrite(op->producer);
+      stmt = new InterfaceCallNode(
+          producer.defined() ? to<Assignment>(producer) : op->producer,
+          strip(op->codeGen), op->temp);
+    }
+  };
+  return StripTensorOwnership().rewrite(stmt);
+}
+
 void TensorBase::cacheComputeKernel(const IndexStmt stmt,
                                     const std::shared_ptr<Module> kernel) {
+  // The kernel cache is static and lives as long as the process. Store a key
+  // that does not own its tensors, or every cached kernel would keep its
+  // operand tensors alive forever.
+  IndexStmt key = stripTensorOwnership(stmt);
   computeKernelsMutex.lock();
-  computeKernels.emplace_back(stmt, kernel);
+  computeKernels.emplace_back(key, kernel);
   computeKernelsMutex.unlock();
 }
 
