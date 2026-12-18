@@ -606,7 +606,8 @@ struct Isomorphic : public IndexNotationVisitorStrict {
         return;
       }
       auto bnode = to<AccelerateNode>(bStmt.ptr);
-      if (!check(anode->consumer, bnode->consumer) ||
+      if (anode->accelGen.getFunctionName() != bnode->accelGen.getFunctionName() ||
+          !check(anode->consumer, bnode->consumer) ||
           !check(anode->producer, bnode->producer)) {
         eq = false;
         return;
@@ -620,7 +621,8 @@ struct Isomorphic : public IndexNotationVisitorStrict {
         return;
       }
       auto bnode = to<InterfaceCallNode>(bStmt.ptr);
-      if (!check(anode->producer, bnode->producer)) {
+      if (anode->codeGen.getFunctionName() != bnode->codeGen.getFunctionName() ||
+          !check(anode->producer, bnode->producer)) {
         eq = false;
         return;
       }
@@ -676,9 +678,21 @@ struct Isomorphic : public IndexNotationVisitorStrict {
     }
     auto bnode = to<SuchThatNode>(bStmt.ptr);
     if (!check(anode->stmt, bnode->stmt) ||
-         anode->predicate != bnode->predicate) {
+        anode->predicate.size() != bnode->predicate.size()) {
       eq = false;
       return;
+    }
+    for (size_t i = 0; i < anode->predicate.size(); i++) {
+      IndexVarRel a = anode->predicate[i], b = bnode->predicate[i];
+      // accelerate relations only add fresh index variables, so match them up to renaming
+      bool same = (a.getRelType() == ACCELERATE && b.getRelType() == ACCELERATE)
+          ? check(a.getNode()->getParents()[0], b.getNode()->getParents()[0]) &&
+            check(a.getNode()->getChildren()[0], b.getNode()->getChildren()[0])
+          : a == b;
+      if (!same) {
+        eq = false;
+        return;
+      }
     }
     eq = true;
   }
@@ -4749,11 +4763,28 @@ IndexStmt IndexStmt::helperCheckForMatches(IndexStmt stmt, std::vector<FunctionI
 std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<FunctionInterface> functionInterfaces) const{
 
   std::vector<IndexStmt> possibleRewrites = generateEquivalentStmts(stmt, 2);
-  std::vector<IndexStmt> possibleStmts;
-  std::stack<std::tuple<Access, ConcreteAccelerateCodeGenerator, FunctionInterface, ArgumentMap>> varCodeGen;
 
-  for (int i = 0; i < possibleRewrites.size(); i++){
-      possibleStmts.push_back(helperCheckForMatches(possibleRewrites[i], functionInterfaces));
+  // [0] binds every interface at once (concretizeAccelerated uses it), [1] binds nothing,
+  // then each interface alone on every rewrite where it matched something.
+  std::vector<IndexStmt> candidates = {helperCheckForMatches(stmt, functionInterfaces), makeConcreteNotation(stmt)};
+  for (auto& f : functionInterfaces){
+    for (auto& rewrite : possibleRewrites){
+      IndexStmt bound = helperCheckForMatches(rewrite, {f});
+      if (!isomorphic(bound, makeConcreteNotation(rewrite))) candidates.push_back(bound);
+    }
+  }
+
+  // Keep a candidate only if it is not isomorphic to a kept one or to one of its rewrites.
+  std::vector<IndexStmt> possibleStmts;
+  for (auto& candidate : candidates){
+    bool seen = std::any_of(possibleStmts.begin(), possibleStmts.end(), [&](IndexStmt kept){
+      if (isomorphic(kept, candidate)) return true;
+      for (auto& rewrite : generateEquivalentStmts(kept)){
+        if (isomorphic(rewrite, candidate)) return true;
+      }
+      return false;
+    });
+    if (!seen) possibleStmts.push_back(candidate);
   }
 
   return possibleStmts;
