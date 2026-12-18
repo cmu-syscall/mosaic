@@ -15,7 +15,7 @@ env:
   # Branch of cmu-syscall/mosaic-artifact that provides the library wrappers
   # (tensor_algebra_systems_lib), scripts/mosaic_env_var.sh and the library
   # build scripts.
-  MOSAIC_ARTIFACT_REF: main
+  MOSAIC_ARTIFACT_REF: feature/library-wrappers
 
 jobs:
   build-test:
