@@ -9,6 +9,7 @@
 #include "test_tensors.h"
 #include "taco/tensor.h"
 #include "taco/index_notation/index_notation.h"
+#include "taco/index_notation/index_notation_nodes.h"
 #include "codegen/codegen.h"
 #include "taco/lower/lowerer_impl_imperative.h"
 #include "taco/accelerator_notation/accel_interface.h"
@@ -2782,4 +2783,47 @@ TEST(interface, endToEndMapper4) {
    A.assemble();
    A.compute();
 
+}
+TEST(interface, autoAccelerateTwoBindingsMkl) {
+  // autoAccelerate binds each term to a different library in one schedule.
+  Tensor<float> X("X", {16, 16}, Format{Dense, Dense}), Y("Y", {16, 16}, Format{Dense, Dense});
+  Tensor<float> Z("Z", {16, 32}, CSR), W("W", {32, 16}, Format{Dense, Dense});
+  Tensor<float> O("O", {16, 16}, Format{Dense, Dense}), expected("expected", {16, 16}, Format{Dense, Dense});
+  for (int a = 0; a < 16; a++) {
+    for (int b = 0; b < 16; b++) {
+      X.insert({a, b}, (float) (rand() % 5));
+      Y.insert({a, b}, (float) (rand() % 5));
+    }
+    for (int b = 0; b < 32; b++) {
+      if (rand() % 3 == 0) Z.insert({a, b}, (float) (rand() % 5));
+    }
+  }
+  for (int a = 0; a < 32; a++) {
+    for (int b = 0; b < 16; b++) {
+      W.insert({a, b}, (float) (rand() % 5));
+    }
+  }
+  X.pack(); Y.pack(); Z.pack(); W.pack();
+
+  IndexVar i("i"), j("j"), k("k"), l("l");
+  O(i, k) = X(i, j) * Y(j, k) + Z(i, l) * W(l, k);
+  IndexStmt stmt = makeReductionNotation(O.getAssignment());
+  stmt = stmt.autoAccelerate(stmt, {new MatrixMultiply(), new SparseMklMM()})[0];
+
+  std::vector<std::string> calls;
+  match(stmt, std::function<void(const InterfaceCallNode*)>([&](const InterfaceCallNode* n) {
+    calls.push_back(n->codeGen.getFunctionName());
+  }));
+  std::sort(calls.begin(), calls.end());
+  ASSERT_EQ((std::vector<std::string>{"cblas_sgemm", "mkl_sparse_s_mm_internal"}), calls);
+
+  O.compile(stmt);
+  O.assemble();
+  O.compute();
+
+  expected(i, k) = X(i, j) * Y(j, k) + Z(i, l) * W(l, k);
+  expected.compile();
+  expected.assemble();
+  expected.compute();
+  ASSERT_TENSOR_EQ(expected, O);
 }

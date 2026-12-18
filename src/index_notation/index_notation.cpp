@@ -3897,6 +3897,8 @@ static Assignment getTensorAccess(IndexStmt stmt, TensorVar t)
     }),
     function<void(const AssignmentNode*,Matcher*)>([&](const AssignmentNode* n,
                                                        Matcher* ctx) {
+      // keep the first assignment that reads t, not every one visited after it
+      if (assign.defined()) return;
       ctx->match(n->rhs);
       if (tensorAccess){
         assign = n;
@@ -4662,15 +4664,8 @@ IndexStmt IndexStmt::accelerate(FunctionInterface functionInterface, IndexExpr e
 
 
 
-std::vector<IndexStmt> generateEquivalentStmts(IndexStmt stmt){
-  std::map<IndexExpr, std::vector<IndexExpr>> exprToreplace;
+static std::vector<IndexStmt> applyRewrites(IndexStmt stmt, const std::map<IndexExpr, std::vector<IndexExpr>>& exprToreplace){
   std::vector<IndexStmt>  possibleRewrites;
-  addIdentityRewrite(stmt, exprToreplace);
-  addCommutativityRewrite(stmt, exprToreplace);
-  addDistributivityRewrites(stmt, exprToreplace);
-  takeCommonTermsOut(stmt, exprToreplace); 
-
-
   for (auto const& it : exprToreplace){
     for (auto expr: it.second){
       std::map<IndexExpr, IndexExpr> substitution;
@@ -4680,7 +4675,15 @@ std::vector<IndexStmt> generateEquivalentStmts(IndexStmt stmt){
   }
 
   return possibleRewrites;
+}
 
+std::vector<IndexStmt> generateEquivalentStmts(IndexStmt stmt){
+  std::map<IndexExpr, std::vector<IndexExpr>> exprToreplace;
+  addIdentityRewrite(stmt, exprToreplace);
+  addCommutativityRewrite(stmt, exprToreplace);
+  addDistributivityRewrites(stmt, exprToreplace);
+  takeCommonTermsOut(stmt, exprToreplace); 
+  return applyRewrites(stmt, exprToreplace);
 }
 
 std::vector<IndexStmt> generateEquivalentStmts(IndexStmt stmt, int depth){
@@ -4760,6 +4763,28 @@ IndexStmt IndexStmt::helperCheckForMatches(IndexStmt stmt, std::vector<FunctionI
   return stmtRewrite;
 }
 
+// Drops the x + 0, x - 0 and x * 1 terms that addIdentityRewrite adds, so candidates that
+// differ only in those compare isomorphic. Only used to compare; returned statements are not
+// changed. These identities are exact in floating point, except that -0 + 0 is +0.
+struct DropIdentityTerms : public IndexNotationRewriter {
+  using IndexNotationRewriter::visit;
+
+  void visit(const AddNode* op) {
+    IndexExpr a = rewrite(op->a), b = rewrite(op->b);
+    expr = equals(b, 0) ? a : equals(a, 0) ? b : IndexExpr(new AddNode(a, b));
+  }
+
+  void visit(const SubNode* op) {
+    IndexExpr a = rewrite(op->a), b = rewrite(op->b);
+    expr = equals(b, 0) ? a : IndexExpr(new SubNode(a, b));
+  }
+
+  void visit(const MulNode* op) {
+    IndexExpr a = rewrite(op->a), b = rewrite(op->b);
+    expr = equals(b, 1) ? a : equals(a, 1) ? b : IndexExpr(new MulNode(a, b));
+  }
+};
+
 std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<FunctionInterface> functionInterfaces) const{
 
   std::vector<IndexStmt> possibleRewrites = generateEquivalentStmts(stmt, 2);
@@ -4776,17 +4801,19 @@ std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<Fun
     }
   }
 
-  // Keep a candidate only if it is not isomorphic to a kept one or to one of its rewrites.
-  std::vector<IndexStmt> possibleStmts;
+  // Drop a candidate that is isomorphic to an earlier one, or to an earlier one with one product
+  // or sum commuted, once identity terms are dropped. Comparing against every earlier candidate,
+  // not only kept ones, chains single commutations. Distributivity is not used: it changes
+  // floating-point results, so schedules that differ by it are kept apart.
+  std::vector<IndexStmt> possibleStmts, seen;
   for (auto& candidate : candidates){
-    bool seen = std::any_of(possibleStmts.begin(), possibleStmts.end(), [&](IndexStmt kept){
-      if (isomorphic(kept, candidate)) return true;
-      for (auto& rewrite : generateEquivalentStmts(kept)){
-        if (isomorphic(rewrite, candidate)) return true;
-      }
-      return false;
-    });
-    if (!seen) possibleStmts.push_back(candidate);
+    IndexStmt withoutIdentities = DropIdentityTerms().rewrite(candidate);
+    bool duplicate = std::any_of(seen.begin(), seen.end(), [&](IndexStmt earlier){ return isomorphic(earlier, withoutIdentities); });
+    if (!duplicate) possibleStmts.push_back(candidate);
+    seen.push_back(withoutIdentities);
+    std::map<IndexExpr, std::vector<IndexExpr>> commuted;
+    addCommutativityRewrite(withoutIdentities, commuted);
+    for (auto& rewrite : applyRewrites(withoutIdentities, commuted)) seen.push_back(rewrite);
   }
 
   return possibleStmts;
