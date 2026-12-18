@@ -11,60 +11,110 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Branch of cmu-syscall/mosaic-artifact that provides the library wrappers
+  # (tensor_algebra_systems_lib), scripts/mosaic_env_var.sh and the library
+  # build scripts.
+  MOSAIC_ARTIFACT_REF: feature/library-wrappers
+
 jobs:
-  build-test-cpu:
-    name: Build (Release, OpenMP) and run tests with OpenBLAS
+  build-test:
+    # One job per external library ("provider"). Mosaic compiles every
+    # generated kernel against the library its environment names, and
+    # OpenBLAS, GSL's gslcblas and MKL all define the same cblas_* symbols,
+    # so each provider's tests run in their own container with only that
+    # library installed. blas also runs the rest of the test suite.
+    # CUDA (cuSPARSE) needs a GPU, so it is not here: run
+    # test/run_provider_tests.sh cuda on a GPU machine.
+    name: Build and test (${{ matrix.provider }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Match the mosaic-artifact Docker image (cmu-syscall/mosaic-artifact
     # Dockerfile): same base image, compiler and apt packages.
     container: docker.io/ubuntu:26.04
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - provider: blas
+            packages: libopenblas-dev
+          - provider: tblis
+            packages: ""
+          - provider: gsl
+            # texinfo: the GSL tensor extension builds its manual.
+            packages: libgsl-dev texinfo
+          - provider: mkl
+            packages: libmkl-dev
+
     env:
       DEBIAN_FRONTEND: noninteractive
       CC: gcc-13
       CXX: g++-13
       CMAKE_POLICY_VERSION_MINIMUM: "3.10"
-      # Mosaic compiles generated kernels at test time and reads these
-      # variables to find external libraries (see src/codegen/module.cpp and
-      # mosaic-artifact/scripts/mosaic_env_var.sh). CI provides OpenBLAS for
-      # the CBLAS interface tests. INCLUDE_PATH and LIB_PATH keep a leading
-      # space because module.cpp appends them directly after "-lm".
-      INCLUDE_PATH: " "
-      LIB_PATH: " "
-      INCLUDE_HEADERS: "#include <cblas.h>"
-      DYNAMIC_LIB_FILES: "-lopenblas"
       # -mavx lets the AVX interface tests compile their intrinsics.
       TACO_CFLAGS: "-O3 -ffast-math -std=c99 -mavx"
-      # Tests that need libraries CI does not install (TBLIS, GSL, MKL, CUDA,
-      # Stardust data), plus known failures tracked separately:
-      #   taco-cli-test: debug "temp dir" output breaks the expected CLI output
-      # accelerateNotation tests are run in their own serial step because
-      # they write SMTpython.py to the working directory.
-      CTEST_EXCLUDE: >-
-        ^interface\.[A-Za-z]*([Tt]blis|GSL|[Gg]sl|MKL|[Mm]kl|[Cc]uda|[Ss]tardust)[A-Za-z]*$|^interface\.(DimReduceDot|tensorPlusSampleCode)$|^taco-cli-test$|^accelerateNotation\.
+      # MKL's GNU threading layer uses the same libgomp as generated code.
+      MKL_THREADING_LAYER: GNU
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       # Installed before checkout so actions/checkout can use git for
-      # submodules. Package list follows the artifact Dockerfile, minus
-      # libmkl-dev and libgsl-dev (not needed until per-library jobs exist)
-      # and interactive tools.
+      # submodules. Package list follows the artifact Dockerfile, with only
+      # this job's library, and without interactive tools.
       - name: Install system packages
         run: |
           apt-get update
           apt-get install -y build-essential gcc-13 g++-13 ca-certificates wget curl git
           apt-get install -y cmake pkg-config
           apt-get install -y python3 python3-z3
-          apt-get install -y libopenblas-dev
+          if [ -n "${{ matrix.packages }}" ]; then
+            apt-get install -y ${{ matrix.packages }}
+          fi
+
+      # Same layout as the artifact, where mosaic is a submodule.
+      - name: Check out mosaic-artifact
+        uses: actions/checkout@v4
+        with:
+          repository: cmu-syscall/mosaic-artifact
+          ref: ${{ env.MOSAIC_ARTIFACT_REF }}
+          path: mosaic-artifact
 
       - uses: actions/checkout@v4
         with:
+          path: mosaic-artifact/mosaic
           submodules: recursive
+
+      - name: Locate mosaic-artifact
+        run: echo "PATH_TO_MOSAIC_ARTIFACT=$GITHUB_WORKSPACE/mosaic-artifact" >> "$GITHUB_ENV"
+
+      # Same steps as the artifact Dockerfile.
+      - name: Build TBLIS
+        if: matrix.provider == 'tblis'
+        run: |
+          source "$PATH_TO_MOSAIC_ARTIFACT/scripts/mosaic_env_var.sh" tblis
+          mkdir -p "$TENSOR_ALGEBRA_SRC" "$TENSOR_ALGEBRA_LIB"
+          BUILD_JOBS="$(nproc)" env -u LIB_PATH bash -e "$PATH_TO_MOSAIC_ARTIFACT/scripts/tblis_download.sh"
+
+      - name: Build the GSL tensor extension
+        if: matrix.provider == 'gsl'
+        run: |
+          git clone https://github.com/zhtvk/tensor.git /tmp/tensor-extension
+          mkdir -p /tmp/tensor-extension/build
+          cd /tmp/tensor-extension/build
+          ../configure --prefix="$PATH_TO_MOSAIC_ARTIFACT/tensor_algebra_systems_lib/tensor"
+          make -j"$(nproc)"
+          make install
+          test -f "$PATH_TO_MOSAIC_ARTIFACT/tensor_algebra_systems_lib/tensor/include/tensor/tensor_float.h"
 
       # Same flags as the artifact Dockerfile, plus OPENMP=ON: without it,
       # generated parallel kernels fail to load (undefined
       # omp_get_thread_num) in the lower.compile and spgemm tests.
       - name: Configure
+        working-directory: mosaic-artifact/mosaic
         run: >-
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=Release
@@ -75,12 +125,13 @@ jobs:
           -DOPENMP=ON
 
       - name: Build
+        working-directory: mosaic-artifact/mosaic
         run: cmake --build build -j "$(nproc)"
 
+      # Which tests each provider runs, and the known failures it skips, are
+      # listed in test/run_provider_tests.sh.
       - name: Test
-        working-directory: build
-        run: ctest --output-on-failure --timeout 600 -j "$(nproc)" -E "$CTEST_EXCLUDE"
-
-      - name: Test accelerator notation (serial)
-        working-directory: build
-        run: ctest --output-on-failure --timeout 600 -j 1 -R '^accelerateNotation\.'
+        working-directory: mosaic-artifact/mosaic
+        run: |
+          source "$PATH_TO_MOSAIC_ARTIFACT/scripts/mosaic_env_var.sh" "${{ matrix.provider }}"
+          test/run_provider_tests.sh "${{ matrix.provider }}" build

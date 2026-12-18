@@ -257,6 +257,9 @@ LowererImplImperative::lower(IndexStmt stmt, string name,
   }
 
   vector<TensorVar> temporaries = getTemporaries(stmt);
+  // Kept on the lowerer too: lowerArgument() checks it to pass a
+  // temporary's fixed dimensions for a DimList argument.
+  this->temporaries = temporaries;
 
   needCompute = {};
   if (generateAssembleCode()) {

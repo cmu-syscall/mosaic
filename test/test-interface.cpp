@@ -2558,6 +2558,63 @@ TEST(interface, cudaSparseGemv) {
 
 }
 
+// A (CSR, 24 x 16) times B (dense, 16 x 8) with cuSPARSE: non-square, so
+// the wrapper has to take k and n from the tensors.
+static void cudaSpMMTest(bool fullStmt) {
+  const int NUM_I = 24, NUM_J = 16, NUM_K = 8;
+  const float SPARSITY = .3;
+  Tensor<float> A("A", {NUM_I, NUM_J}, CSR);
+  Tensor<float> B("B", {NUM_J, NUM_K}, {Dense, Dense});
+  Tensor<float> C("C", {NUM_I, NUM_K}, {Dense, Dense}, 0);
+  Tensor<float> expected("expected", {NUM_I, NUM_K}, {Dense, Dense});
+
+  srand(4357);
+  for (int i = 0; i < NUM_I; i++) {
+    for (int j = 0; j < NUM_J; j++) {
+      float rand_float = (float)rand()/(float)(RAND_MAX);
+      if (rand_float < SPARSITY) {
+        A.insert({i, j}, (float) ((int) (rand_float*3/SPARSITY)));
+      }
+    }
+  }
+  for (int j = 0; j < NUM_J; j++) {
+    for (int k = 0; k < NUM_K; k++) {
+      B.insert({j, k}, (float) ((j + 2*k) % 5));
+    }
+  }
+  A.pack();
+  B.pack();
+
+  IndexVar i("i"), j("j"), k("k");
+  IndexExpr accelerateExpr = A(i, j) * B(j, k);
+  C(i, k) = accelerateExpr;
+
+  IndexStmt stmt = C.getAssignment().concretize();
+  if (fullStmt) {
+    stmt = stmt.accelerate(new CudaSpMMFull(), accelerateExpr, true);
+  } else {
+    stmt = stmt.accelerate(new CudaSpMM(), accelerateExpr);
+  }
+  C.compile(stmt);
+  C.assemble();
+  C.compute();
+
+  expected(i, k) = accelerateExpr;
+  expected.compile();
+  expected.assemble();
+  expected.compute();
+
+  ASSERT_TENSOR_EQ(expected, C);
+}
+
+TEST(interface, cudaSparseSpMM) {
+  cudaSpMMTest(false);
+}
+
+TEST(interface, cudaSparseSpMMFull) {
+  cudaSpMMTest(true);
+}
+
 TEST(interface, symmtericMklGemv) {
 
    // actual computation
