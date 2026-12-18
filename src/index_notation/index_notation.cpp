@@ -3979,7 +3979,7 @@ static IndexStmt rewriteStmt(IndexStmt stmtRewrite, Access workspace, ConcreteAc
       std::map<IndexVar, IndexVar> precomputeMap;
       std::vector<IndexVar> precomputeVars;
 
-      for (auto iVar : tensorAccess.getRhs().getIndexVars()){ 
+      for (auto iVar : workspace.getIndexVars()){
         IndexVar iv;
         precomputeMap[iVar] = iv;
         precomputeVars.push_back(iv);
@@ -4764,12 +4764,14 @@ std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<Fun
 
   std::vector<IndexStmt> possibleRewrites = generateEquivalentStmts(stmt, 2);
 
-  // [0] binds every interface at once (concretizeAccelerated uses it), [1] binds nothing,
-  // then each interface alone on every rewrite where it matched something.
+  // [0] binds every interface at once (concretizeAccelerated uses it), [1] binds nothing, then
+  // every interface at once and each interface alone on every rewrite where something matched.
   std::vector<IndexStmt> candidates = {helperCheckForMatches(stmt, functionInterfaces), makeConcreteNotation(stmt)};
-  for (auto& f : functionInterfaces){
+  std::vector<std::vector<FunctionInterface>> interfaceSets = {functionInterfaces};
+  for (auto& f : functionInterfaces) interfaceSets.push_back({f});
+  for (auto& interfaces : interfaceSets){
     for (auto& rewrite : possibleRewrites){
-      IndexStmt bound = helperCheckForMatches(rewrite, {f});
+      IndexStmt bound = helperCheckForMatches(rewrite, interfaces);
       if (!isomorphic(bound, makeConcreteNotation(rewrite))) candidates.push_back(bound);
     }
   }
