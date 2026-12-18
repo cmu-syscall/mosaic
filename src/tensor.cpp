@@ -21,6 +21,7 @@
 //#include "codegen/codegen_cuda.h"
 //#include "taco/taco_tensor_t.h"
 #include "taco/index_notation/index_notation_visitor.h"
+#include "taco/index_notation/index_notation_rewriter.h"
 #include "taco/index_notation/transformations.h"
 #include "taco/ir/ir.h"
 #include "taco/ir/ir_printer.h"
@@ -501,11 +502,12 @@ static inline map<TensorVar, TensorBase> getTensors(const IndexExpr& expr);
 /// tensors that was used in an expression when we later want to pack arguments.
 struct AccessTensorNode : public AccessNode {
   AccessTensorNode(TensorBase tensor, const std::vector<IndexVar>& indices)
-      :  AccessNode(tensor.getTensorVar(), indices, {}, false), 
-         tensorPtr(tensor.content) {}
+      :  AccessNode(tensor.getTensorVar(), indices, {}, false),
+         tensorPtr(tensor.content), tensorOwner(tensor.content) {}
 
   AccessTensorNode(TensorBase tensor, const std::vector<std::shared_ptr<IndexVarInterface>>& indices)
-    : AccessNode(tensor.getTensorVar()), tensorPtr(tensor.content) {
+    : AccessNode(tensor.getTensorVar()), tensorPtr(tensor.content),
+      tensorOwner(tensor.content) {
     // Create the vector of IndexVar to assign to this->indexVars.
     std::vector<IndexVar> ivars(indices.size());
     for (size_t i = 0; i < indices.size(); i++) {
@@ -543,11 +545,16 @@ struct AccessTensorNode : public AccessNode {
     this->indexVars = std::move(ivars);
   }
 
-  // We hold a weak_ptr to the accessed TensorBase to avoid creating a reference
-  // cycle between the accessed TensorBase and this AccessTensorNode, since the
-  // TensorBase will store the AccessTensorNode (as part of an IndexExpr) as a
-  // field on itself. Not using a weak pointer results in leaking TensorBases.
+  // An access keeps the accessed tensor alive (tensorOwner), so operand tensors
+  // that are temporaries, e.g. `A(i) = makeB()(i)`, stay valid until A is
+  // packed and computed. A tensor stores its own assignment, so an access to
+  // the tensor that owns the assignment (its left-hand side, or a
+  // self-reference on the right-hand side) would form a reference cycle and
+  // leak the tensor. TensorBase::setAssignment therefore calls
+  // releaseOwnership() on those accesses, leaving only the weak tensorPtr.
   std::weak_ptr<TensorBase::Content> tensorPtr;
+  mutable std::shared_ptr<TensorBase::Content> tensorOwner;
+  void releaseOwnership() const { tensorOwner.reset(); }
   TensorBase getTensor() const {
     TensorBase tensor;
     tensor.content = tensorPtr.lock();
@@ -648,10 +655,67 @@ void TensorBase::accelerateOff(){
   content->accelerate = false;
 }
 
+/// Returns a copy of `stmt` in which every AccessTensorNode is replaced by a
+/// plain AccessNode with the same TensorVar, index variables and modifiers.
+/// The copy compares as isomorphic to the original but does not own any of
+/// the tensors it accesses (see AccessTensorNode::tensorOwner).
+static IndexStmt stripTensorOwnership(IndexStmt stmt) {
+  struct StripTensorOwnership : public IndexNotationRewriter {
+    using IndexNotationRewriter::visit;
+
+    void visit(const AccessNode* op) {
+      if (isa<AccessTensorNode>(op)) {
+        expr = new AccessNode(op->tensorVar, op->indexVars,
+                              op->packageModifiers(), op->isAccessingStructure);
+      } else {
+        expr = op;
+      }
+    }
+
+    // IndexNotationRewriter skips the left-hand side of assignments.
+    void visit(const AssignmentNode* op) {
+      IndexExpr lhs = rewrite(op->lhs);
+      IndexExpr rhs = rewrite(op->rhs);
+      if (lhs == op->lhs && rhs == op->rhs) {
+        stmt = op;
+      } else {
+        stmt = new AssignmentNode(to<Access>(lhs), rhs, op->op);
+      }
+    }
+
+    // Accelerator code generators hold the expressions they replace. The
+    // isomorphism check ignores them, so strip them as well.
+    ConcreteAccelerateCodeGenerator strip(
+        const ConcreteAccelerateCodeGenerator& gen) {
+      return ConcreteAccelerateCodeGenerator(
+          gen.getFunctionName(), gen.getReturnType(), rewrite(gen.getLHS()),
+          rewrite(gen.getRHS()), gen.getArguments(), gen.getCallBefore(),
+          gen.getCallAfter());
+    }
+
+    void visit(const AccelerateNode* op) {
+      stmt = new AccelerateNode(rewrite(op->consumer), rewrite(op->producer),
+                                strip(op->accelGen));
+    }
+
+    void visit(const InterfaceCallNode* op) {
+      IndexStmt producer = rewrite(op->producer);
+      stmt = new InterfaceCallNode(
+          producer.defined() ? to<Assignment>(producer) : op->producer,
+          strip(op->codeGen), op->temp);
+    }
+  };
+  return StripTensorOwnership().rewrite(stmt);
+}
+
 void TensorBase::cacheComputeKernel(const IndexStmt stmt,
                                     const std::shared_ptr<Module> kernel) {
+  // The kernel cache is static and lives as long as the process. Store a key
+  // that does not own its tensors, or every cached kernel would keep its
+  // operand tensors alive forever.
+  IndexStmt key = stripTensorOwnership(stmt);
   computeKernelsMutex.lock();
-  computeKernels.emplace_back(stmt, kernel);
+  computeKernels.emplace_back(key, kernel);
   computeKernelsMutex.unlock();
 }
 
@@ -1057,6 +1121,24 @@ void TensorBase::operator=(const IndexExpr& expr) {
 
 void TensorBase::setAssignment(Assignment assignment) {
   content->assignment = makeReductionNotation(assignment);
+
+  // Break reference cycles: accesses to this tensor inside its own assignment
+  // must not own it (see AccessTensorNode::tensorOwner).
+  const Content* self = content.get();
+  auto releaseSelf = [self](const AccessNode* node) {
+    if (isa<AccessTensorNode>(node)) {
+      auto access = to<AccessTensorNode>(node);
+      if (access->tensorPtr.lock().get() == self) {
+        access->releaseOwnership();
+      }
+    }
+  };
+  for (const Assignment& a : {content->assignment, assignment}) {
+    if (!a.defined()) continue;
+    // IndexNotationVisitor does not visit the left-hand side, so do it here.
+    releaseSelf(getNode(a.getLhs()));
+    match(a.getRhs(), std::function<void(const AccessNode*)>(releaseSelf));
+  }
 }
 
 Assignment TensorBase::getAssignment() const {
