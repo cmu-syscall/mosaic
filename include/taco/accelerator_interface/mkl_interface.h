@@ -100,6 +100,16 @@ public:
         IndexVar k;
 };
 
+// SparseMklMM for accelerate(..., fullStmt=true): the output is passed as a
+// tensor, so the wrapper (mkl_sparse_s_mm_full_internal in mosaic-artifact
+// tensor_algebra_systems_lib/mkl-wrappers.h) writes into it directly instead
+// of into a temporary that is then copied.
+class SparseMklMMFull : public SparseMklMM {
+public:
+    std::string getFunctionName() const override {return "mkl_sparse_s_mm_full_internal";}
+    bool writesOutputTensor() const override {return true;}
+};
+
 class MklSymmgemv : public AbstractFunctionInterface{
     public: 
         MklSymmgemv() : x(TensorObject(Type(taco::Float32, {Dimension(), Dimension()}), Format{Dense, Dense})), 

@@ -26,6 +26,7 @@ class CudaSpmv : public AbstractFunctionInterface{
                                                 };}
         std::string getReturnType() const override {return "void";}
         std::string getFunctionName() const override {return "cuda_spmv";}
+        bool runsOnGPU() const override {return true;}
     private: 
         TensorObject x;
         TensorObject y;
@@ -62,6 +63,7 @@ public:
 
         std::string getReturnType() const override {return "void";}
         std::string getFunctionName() const override {return "cuda_spmm";}
+        bool runsOnGPU() const override {return true;}
     private:
         TensorObject x;
         TensorObject y;
@@ -77,6 +79,7 @@ public:
 class CudaSpMMFull : public CudaSpMM {
 public:
     std::string getFunctionName() const override {return "cuda_spmm_full";}
+    bool writesOutputTensor() const override {return true;}
 };
 
 #endif

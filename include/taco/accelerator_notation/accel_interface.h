@@ -557,7 +557,18 @@ struct AbstractFunctionInterface :  public util::Manageable<AbstractFunctionInte
     // General-purpose C++ function that can encode any other constraints that
     // the AcceleratorStmt and DynamicStmt cannot encode. 
     virtual bool checkerFunction(IndexStmt stmt) const {return true;}
-    
+
+    // True if the wrapper takes the output tensor itself and overwrites it,
+    // instead of filling a temporary that Mosaic then copies into the output.
+    // Such an interface can only be bound to a whole statement, with
+    // accelerate(..., fullStmt=true). enumerateBindings uses this to decide
+    // how to bind it.
+    virtual bool writesOutputTensor() const {return false;}
+
+    // True if the function runs on a GPU (its wrapper moves operands between
+    // host and device). Lets binding heuristics tell host and device
+    // candidates apart.
+    virtual bool runsOnGPU() const {return false;}
 
 };
 

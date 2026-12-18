@@ -1,4 +1,5 @@
 #include "taco/index_notation/index_notation.h"
+#include "taco/index_notation/autoschedule.h"
 
 #include <algorithm>
 #include <iostream>
@@ -3965,7 +3966,11 @@ static IndexStmt rewriteStmt(IndexStmt stmtRewrite, Access workspace, ConcreteAc
       std::map<IndexVar, IndexVar> precomputeMap;
       std::vector<IndexVar> precomputeVars;
 
-      for (auto iVar : tensorAccess.getRhs().getIndexVars()){ 
+      // The workspace's own variables, not every variable of the consumer's
+      // right-hand side: with several bound subexpressions (e.g.
+      // A(i,k) = t1(i,k) + t2(i,k)) the right-hand side repeats them.
+      std::vector<IndexVar> workspaceVars = workspace.getIndexVars();
+      for (auto iVar : workspaceVars){
         IndexVar iv;
         precomputeMap[iVar] = iv;
         precomputeVars.push_back(iv);
@@ -3978,7 +3983,7 @@ static IndexStmt rewriteStmt(IndexStmt stmtRewrite, Access workspace, ConcreteAc
 
       string reason;
       for (int l = 0; l < (int) precomputeVars.size(); l++) {
-        IndexVar i = tensorAccess.getLhs().getIndexVars().at(l);
+        IndexVar i = workspaceVars.at(l);
         IndexVar iw = precomputeVars.at(l);
 
         if (i != iw) {
@@ -4757,6 +4762,173 @@ std::vector<IndexStmt> IndexStmt::autoAccelerate(IndexStmt stmt, std::vector<Fun
   }
 
   return possibleStmts;
+}
+
+
+// ---------------------------------------------------------------------------
+// enumerateBindings (declared in taco/index_notation/autoschedule.h). It lives
+// here because it reuses the static helpers that autoAccelerate and
+// accelerate are built from.
+
+namespace {
+
+// A subexpression of a rewrite that matches an interface.
+struct BindingMatch {
+  FunctionInterface interface;
+  AcceleratorAssignment reference;   // the interface's statement, reduction notation
+  IndexExpr expr;
+  ArgumentMap argumentMap;
+  std::string key;                   // "<function>:<expr>", for deduplication
+};
+
+// Same check autoAccelerate makes: drop the match if the interface has
+// constraints that no tiling of these dimensions satisfies.
+bool constraintsSatisfiable(const FunctionInterface& interface, IndexExpr expr) {
+  if (!interface.getNode()->getConstraints().defined()) return true;
+  std::map<IndexVar, int> currentDims;
+  for (auto entry : expr.getIndexVarDomains()) {
+    currentDims[entry.first] = (int) entry.second.getSize();
+  }
+  GenerateSMTCode condition(interface.getNode()->getConstraints(), {}, currentDims, true);
+  return condition.isSat();
+}
+
+// True if `inner` is the node `outer` or one of its subexpressions.
+bool containsExpr(IndexExpr outer, IndexExpr inner) {
+  if (outer == inner) return true;
+  Access marker(TensorVar(Type(inner.getDataType(), Shape())));
+  return !equals(replace(outer, std::map<IndexExpr, IndexExpr>{{inner, marker}}), outer);
+}
+
+std::string bindingKey(const std::string& functionName, IndexExpr expr) {
+  return functionName + ":" + util::toString(expr);
+}
+
+}
+
+std::vector<BindingCandidate> enumerateBindings(IndexStmt stmt,
+                                                const std::vector<FunctionInterface>& interfaces,
+                                                int rewriteDepth, size_t maxCandidates) {
+  taco_uassert(isa<Assignment>(stmt))
+      << "enumerateBindings needs an assignment, e.g. A.getAssignment(); got " << stmt;
+  if (isEinsumNotation(stmt)) {
+    stmt = makeReductionNotation(stmt);
+  }
+  taco_uassert(isReductionNotation(stmt)) << "Not index or reduction notation: " << stmt;
+
+  std::vector<BindingCandidate> candidates;
+  std::set<std::string> seen;
+  candidates.push_back({makeConcreteNotation(stmt), {}});
+
+  std::set<const AbstractFunctionInterface*> visitedInterfaces;
+  std::vector<FunctionInterface> temporaryInterfaces, inPlaceInterfaces;
+  for (auto& interface : interfaces) {
+    taco_uassert(interface.getNode() != nullptr) << "Undefined function interface";
+    if (!visitedInterfaces.insert(interface.getNode()).second) continue;
+    taco_uassert(isa<AcceleratorAssignment>(interface.getNode()->getStmt()))
+        << "Reference statement in function interface must be an assignment";
+    (interface.getNode()->writesOutputTensor() ? inPlaceInterfaces : temporaryInterfaces)
+        .push_back(interface);
+  }
+
+  // Temporary bindings: every set of non-overlapping matches, per rewrite.
+  for (IndexStmt rewrite : generateEquivalentStmts(stmt, rewriteDepth)) {
+    if (candidates.size() >= maxCandidates) break;
+    if (!isa<Assignment>(rewrite)) continue;
+    IndexExpr rhs = to<Assignment>(rewrite).getRhs();
+
+    std::vector<BindingMatch> matches;
+    for (auto& interface : temporaryInterfaces) {
+      AcceleratorAssignment reference =
+          makeReductionNotation(to<AcceleratorAssignment>(interface.getNode()->getStmt()));
+      std::vector<IndexExpr> visited;
+      for (auto expr : allMatchedOpPatterns(rhs, reference.getRhs())) {
+        if (std::any_of(visited.begin(), visited.end(),
+                        [&](IndexExpr previous) { return previous == expr; })) continue;
+        visited.push_back(expr);
+        ArgumentMap argumentMap = hasPreciseMatch(expr, reference.getRhs());
+        if (!argumentMap.possible || !constraintsSatisfiable(interface, expr)) continue;
+        matches.push_back({interface, reference, expr, argumentMap,
+                           bindingKey(interface.getNode()->getFunctionName(), expr)});
+      }
+    }
+
+    // Depth-first over subsets of matches, in match order, skipping overlaps.
+    std::vector<size_t> chosen;
+    std::function<void(size_t)> extend = [&](size_t next) {
+      for (size_t m = next; m < matches.size() && candidates.size() < maxCandidates; m++) {
+        bool overlaps = false;
+        for (size_t c : chosen) {
+          if (containsExpr(matches[c].expr, matches[m].expr) ||
+              containsExpr(matches[m].expr, matches[c].expr)) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (overlaps) continue;
+        chosen.push_back(m);
+
+        std::vector<std::string> keys;
+        for (size_t c : chosen) keys.push_back(matches[c].key);
+        std::sort(keys.begin(), keys.end());
+        // Rewrites that bind the same subexpressions to the same functions
+        // differ only in how the unbound rest is written, so keep the first
+        // (the least rewritten statement: rewrites come breadth-first).
+        std::string key = util::join(keys, ";");
+        if (seen.insert(key).second) {
+          std::map<IndexExpr, IndexExpr> substitution;
+          std::vector<Access> workspaces;
+          for (size_t c : chosen) {
+            Access workspace = replaceTemporary(rewrite, matches[c].expr, matches[c].reference,
+                                                matches[c].argumentMap);
+            substitution[matches[c].expr] = workspace;
+            workspaces.push_back(workspace);
+          }
+          IndexStmt bound = makeConcreteNotation(replace(rewrite, substitution));
+          BindingCandidate candidate;
+          // Last binding first, the order autoAccelerate rewrites them in.
+          for (size_t c = chosen.size(); c-- > 0;) {
+            const BindingMatch& match = matches[chosen[c]];
+            IndexExpr workspace = workspaces[c];
+            auto codeGen = getConcreteCodeGenerator(match.expr, workspace, match.argumentMap,
+                                                    match.interface);
+            bound = rewriteStmt(bound, workspaces[c], codeGen, match.interface, match.argumentMap);
+          }
+          for (size_t c : chosen) {
+            candidate.bindings.push_back({matches[c].interface, matches[c].expr, false});
+          }
+          candidate.stmt = bound;
+          candidates.push_back(candidate);
+        }
+        extend(m + 1);
+        chosen.pop_back();
+      }
+    };
+    extend(0);
+  }
+
+  // In-place bindings of the whole statement.
+  IndexStmt concrete = makeConcreteNotation(stmt);
+  std::vector<Assignment> assignments;
+  match(concrete, std::function<void(const AssignmentNode*)>(
+      [&](const AssignmentNode* node) { assignments.push_back(node); }));
+  bool singleAssignment = assignments.size() == 1 && !isa<Where>(concrete);
+  for (auto& interface : inPlaceInterfaces) {
+    if (!singleAssignment || candidates.size() >= maxCandidates) break;
+    IndexExpr rhs = assignments[0].getRhs();
+    AcceleratorAssignment reference = to<AcceleratorAssignment>(interface.getNode()->getStmt());
+    if (!hasPreciseMatch(rhs, makeReductionNotation(reference).getRhs()).possible &&
+        !hasPreciseMatch(rhs, reference.getRhs()).possible) continue;
+    if (!constraintsSatisfiable(interface, rhs)) continue;
+    try {
+      candidates.push_back({concrete.accelerate(interface, rhs, true), {{interface, rhs, true}}});
+    } catch (const TacoException&) {
+      // accelerate rejected it (e.g. the right-hand side is not the whole
+      // statement); not a candidate.
+    }
+  }
+
+  return candidates;
 }
 
 
